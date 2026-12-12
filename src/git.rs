@@ -249,7 +249,40 @@ async fn merge_base(
             return commit_sha(&line_in(dir, &["merge-base", commit, target]).await?);
         }
     }
+    // Only `git clone` writes `refs/remotes/<remote>/HEAD`. A repository
+    // pushed from `git init` never has it, so ask the remote which branch its
+    // HEAD names and use that branch's tracking ref.
+    if let Some(target) = remote_default_branch(dir, remote).await {
+        return commit_sha(&line_in(dir, &["merge-base", commit, &target]).await?);
+    }
     Err(GitError::NoBase(remote.to_owned()))
+}
+
+/// The local tracking ref of the branch `remote`'s HEAD names, when the
+/// remote answers without a prompt and the ref exists here.
+async fn remote_default_branch(dir: &Path, remote: &str) -> Option<String> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-remote", "--symref", "--", remote, "HEAD"])
+        // A hook has no one to answer a credential prompt.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .await
+        .ok()
+        .filter(|output| output.status.success())?;
+    let branch = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("ref: refs/heads/")?
+                .strip_suffix("\tHEAD")
+                .map(str::to_owned)
+        })?;
+    let target = format!("refs/remotes/{remote}/{branch}");
+    line_in(dir, &["rev-parse", "--verify", "--quiet", &target])
+        .await
+        .ok()?;
+    Some(target)
 }
 
 /// The merge-base of `HEAD` with its upstream branch, or with `remote`'s
@@ -686,6 +719,67 @@ mod tests {
             .unwrap();
         assert!(output.status.success(), "git {args:?}: {output:?}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// `git init` and a push, not `git clone`, leave no `origin/HEAD`. A new
+    /// branch still has the remote's default branch as its base.
+    #[tokio::test]
+    async fn a_checkout_without_origin_head_asks_the_remote_for_its_default_branch() {
+        let temporary = tempfile::tempdir().unwrap();
+        let remote = temporary.path().join("remote.git");
+        let dir = &temporary.path().join("repo");
+        std::fs::create_dir_all(dir).unwrap();
+        run(
+            dir,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        run(dir, &["init", "-q", "-b", "main"]);
+        run(dir, &["config", "user.email", "dev@example.com"]);
+        run(dir, &["config", "user.name", "dev"]);
+        run(dir, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        run(dir, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        let base_sha = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        run(dir, &["push", "-q", "origin", "main"]);
+        run(dir, &["switch", "-q", "-c", "feature"]);
+        run(dir, &["commit", "-q", "--allow-empty", "-m", "feature"]);
+        let head = run(dir, &["rev-parse", "HEAD"]).trim().to_owned();
+        assert!(
+            line_in(
+                dir,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    "refs/remotes/origin/HEAD"
+                ]
+            )
+            .await
+            .is_err()
+        );
+
+        // The pre-push hook's new branch, and a local review with no upstream.
+        assert_eq!(
+            new_branch_base(dir, "origin", &head).await.unwrap(),
+            base_sha
+        );
+        assert_eq!(base(dir, "origin").await.unwrap(), base_sha);
+
+        // A remote that cannot answer still leaves no base, rather than a guess.
+        run(
+            dir,
+            &["remote", "set-url", "origin", "/nonexistent/remote.git"],
+        );
+        assert!(matches!(
+            new_branch_base(dir, "origin", &head).await,
+            Err(GitError::NoBase(_))
+        ));
     }
 
     #[tokio::test]
